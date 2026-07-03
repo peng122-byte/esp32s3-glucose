@@ -1,0 +1,23 @@
+# ============================================================
+# sdkconfig.defaults —— N16R8 关键配置基线（2026/06/17 建立）
+#
+# 作用：当 sdkconfig 不存在/被删除/被重新生成时，ESP-IDF 用这里的值
+#       作为默认，确保下面这几项【绝不丢失】。
+#
+# 背景：PSRAM 已经丢过 2 次（5/14、6/16），每次都靠手动重配补回。
+#       本文件把 target / Flash / PSRAM 锁成默认，焊死这个反复出现的坑。
+#       对应铁律：feedback_sdkconfig_check。
+# ============================================================
+
+# --- 主控 ---
+CONFIG_IDF_TARGET="esp32s3"
+
+# --- Flash: 16MB (N16) ---
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_ESPTOOLPY_FLASHSIZE="16MB"
+
+# --- PSRAM: 8MB 八线(OCT) 80MHz (R8) ---
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_SPIRAM_SPEED_80M=y
+CONFIG_SPIRAM_USE_MALLOC=y
