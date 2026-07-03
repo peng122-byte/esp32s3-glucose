@@ -5,12 +5,10 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
-#include "freertos/queue.h"
 #include "esp_chip_info.h"
 #include "esp_flash.h"
 #include "esp_psram.h"
 #include "esp_system.h"
-#include "esp_timer.h"
 #include "esp_log.h"
 #include "nvs_flash.h"
 #include "nvs.h"
@@ -219,93 +217,44 @@ static void max30102_task(void *arg)
     }
 }
 
-// 采集会话状态（page1 业务）
-typedef enum {
-    SCENE_FASTING = 0,
-    SCENE_PP1H    = 1,
-    SCENE_PP2H    = 2,
-    SCENE_RANDOM  = 3,
-} scene_t;
+// 检测状态（page1 业务）
+// 7/03 重构：训练数据已封板，page1 不再分场景采集，改成纯"检测"入口——
+// 按开始后 30s 采集窗口结束，4 个场景（空腹/餐后1h/餐后2h/随机）一次性全算，不写 NVS。
+static bool  s_collecting = false; // 是否处于 30s 检测窗口
+static int   s_col_sec    = 0;     // 已检测秒数（0~30）
 
-static scene_t  s_scene       = SCENE_FASTING;
-static int      s_truth_mgdl  = 120;   // 占位常量（真值改走 Excel，truth_mgdl 存此占位、不训练）
-static bool     s_collecting  = false; // 是否处于 30s 采集窗口
-static int      s_col_sec     = 0;     // 已采集秒数（0~30）
-static bool     s_detect_mode = false; // true=page0直接检测(4场景自动全算,不存NVS); false=page1训练采集(原逻辑)
+// 最近一次检测结果：4 场景预测值(mg/dL) + 原始 6 传感器快照
+// 数组下标与 glucose_predict.h 的 GP_SCENE_* 常量同序：0=空腹 1=餐后1h 2=餐后2h 3=随机
+// 供 page2 bRetest（同一份传感器快照重算）和 page3 波形（进页时清空重画）复用
+static float s_scene_mgdl[4];
+static bool  s_scene_result_valid = false;
+static float s_snap_hr, s_snap_spo2, s_snap_to, s_snap_ta, s_snap_rh1, s_snap_rh2;
 
-// 一条 30s 采集记录（30s 窗口结束时填充，bSave 时入 NVS）
-typedef struct {
-    uint32_t ts_sec;        // 启动后秒数（无 RTC，断电重置）
-    uint8_t  scene;         // 0~3 对应 SCENE_*
-    int16_t  truth_mgdl;    // 真值标签
-    float    hr, spo2;      // MAX30102
-    float    to, ta;        // GY906 / SHT30#2
-    float    rh1, rh2;      // SHT30#1 / SHT30#2
-} collect_record_t;
+// page3 波形重画标志：touch cb 里只置位（cb 在 nextion 内部 RX task 上下文，禁阻塞），
+// 真正的"切页等渲染再画"放到 1Hz 的 nextion_refresh_task 里做
+static bool s_p3_redraw_pending = false;
 
-static collect_record_t g_last_record;
-static bool             g_has_record = false;   // 30s 窗口完成才置 true
+// 前向声明：push_scene_trend_to_screen 定义在文件靠后，nextion_refresh_task 里要调用
+static void push_scene_trend_to_screen(void);
 
-// M3：最近一次预测结果（30s DONE 后填充，bRetest 重算）
-static predict_result_t g_last_predict;
-static bool             g_has_predict = false;
+// page0 compID（7/03 实测：去采集/去预测二选一删掉后合并成一个"检测"按钮）
+#define CID_P0_B_DETECT  7
+#define CID_P0_B_DEBUG   8
 
-// 趋势波形缓存：最近 N 条【预测值】(mg/dL)，仅本次开机内累积。
-// 6/21 重构：原 sTrend 画历史 truth，但真值改走 Excel、端上 truth 占位 → 平线。
-// 改画预测值，且用 RAM 而非 NVS，避免为存预测值改记录结构而 erase 掉正在采的真实数据。
-#define PRED_HIST_N 7
-static int16_t s_pred_hist[PRED_HIST_N];
-static int     s_pred_n = 0;
+// page1 compID（7/03 实测：场景 Radio 已删，页面只剩检测相关 3 个按钮）
+#define CID_P1_B_START     3
+#define CID_P1_B_CANCEL    4
+#define CID_P1_B_BACK       5
 
-// NVS 持久化
-#define NVS_NS_GLUCOSE   "glucose"   // namespace（≤15 字符）
-#define NVS_KEY_NEXT_ID  "next_id"   // u32 自增计数
+// page2 compID（7/03 实测：sTrend 剪切去 page3 + 删 tGlucose/tClarke 后，bRetest/bBack 各自再前移一位）
+#define CID_P2_B_RETEST     1
+#define CID_P2_B_BACK       2
 
-static QueueHandle_t s_save_queue = NULL;       // cb → save_task 单向消息
-
-// 前向声明：导出 NVS 采集记录为 CSV（定义在文件末尾，进 Debug 页时调用）
-static void nvs_dump_csv(void);
-
-// page0 compID（与 [[UI草图_v1.md]] §1 同步）
-#define CID_P0_B_GOCOL   7
-#define CID_P0_B_GOPRED  8
-#define CID_P0_B_DEBUG   9
-
-// page1 compID（与 [[UI草图_v1.md]] §2 同步，5/26 实测）
-#define CID_P1_R_FASTING    1
-#define CID_P1_R_PP1H       3
-#define CID_P1_R_PP2H       5
-#define CID_P1_R_RAND       7
-// 6/21：HMI 删真值控件(nTruth/±, 原 id 9/10/11) + 冗余的 bSave 后，page1 按钮 id 重排。
-// radio(1/3/5/7) 在被删控件之前 → 不变；START/CANCEL 不变；BACK 因 bSave 删除再 -1 → 13。
-#define CID_P1_B_START     11
-#define CID_P1_B_CANCEL    12
-#define CID_P1_B_BACK      13
-
-// page2 compID（5/26 实测）
-#define CID_P2_B_RETEST     4
-#define CID_P2_B_BACK       5
-
-// page3 compID（5/26 实测）
-#define CID_P3_B_LEDUP      5
-#define CID_P3_B_LEDDOWN    6
-#define CID_P3_B_REBOOT     7
-#define CID_P3_B_BACK       8
-
-// page1 4 Radio 互斥（设当前 val=1，其他 val=0）
-static void page1_select_scene(scene_t s)
-{
-    if (!s_nextion) return;
-    s_scene = s;
-    nextion_set_val(s_nextion, "rFasting", s == SCENE_FASTING ? 1 : 0);
-    nextion_set_val(s_nextion, "rPp1h",    s == SCENE_PP1H    ? 1 : 0);
-    nextion_set_val(s_nextion, "rPp2h",    s == SCENE_PP2H    ? 1 : 0);
-    nextion_set_val(s_nextion, "rRand",    s == SCENE_RANDOM  ? 1 : 0);
-    ESP_LOGI(TAG, "[SCENE] -> %d", (int)s);
-}
+// page3 compID（7/03 实测：调试控件已删，只剩返回按钮 + sTrend 波形）
+#define CID_P3_B_BACK       1
 
 // 屏触摸事件回调（在 nextion 内部 RX task 上下文运行，禁阻塞）
-// 当前为骨架：跳页 + Radio 互斥 + 真值步进 + 启停日志，30s 采集窗口走 collect_task（待写）
+// 处理跳页 + 检测开始/取消/重测 + 调试页返回；30s 检测窗口的实际工作在 collect_task 里做
 static void on_nextion_touch(uint8_t page, uint8_t comp, uint8_t event, void *user)
 {
     (void)user;
@@ -316,19 +265,13 @@ static void on_nextion_touch(uint8_t page, uint8_t comp, uint8_t event, void *us
 
     if (page == 0) {
         switch (comp) {
-        case CID_P0_B_GOCOL:  nextion_set_page(s_nextion, 1); break;
-        case CID_P0_B_GOPRED:
-            // 检测模式：不需要手选场景，直接起 30s 采集窗口，完成后 4 场景一起算
-            // 复用 page1 现成的倒计时/进度条 UI（page1 的场景 Radio 在此模式下是摆设，不影响结果）
-            s_detect_mode = true;
-            s_collecting  = true;
-            s_col_sec     = 0;
+        case CID_P0_B_DETECT:
             nextion_set_page(s_nextion, 1);
-            ESP_LOGI(TAG, "[DETECT] START (30s window, 场景由算法侧4选枚举，无需手选)");
             break;
         case CID_P0_B_DEBUG:
+            // 7/03：debug 调试数据已删，这页现在只放场景对比波形；训练数据已封板，不再导出 CSV
             nextion_set_page(s_nextion, 3);
-            nvs_dump_csv();   // 进 Debug 页顺便把全部采集记录 dump 成 CSV 到串口
+            s_p3_redraw_pending = true;
             break;
         default: break;
         }
@@ -337,33 +280,19 @@ static void on_nextion_touch(uint8_t page, uint8_t comp, uint8_t event, void *us
 
     if (page == 1) {
         switch (comp) {
-        case CID_P1_R_FASTING: page1_select_scene(SCENE_FASTING); break;
-        case CID_P1_R_PP1H:    page1_select_scene(SCENE_PP1H);    break;
-        case CID_P1_R_PP2H:    page1_select_scene(SCENE_PP2H);    break;
-        case CID_P1_R_RAND:    page1_select_scene(SCENE_RANDOM);  break;
-
-        // 6/21 重构：真值改走 Excel 事后录入，page1 nTruth/±按钮已废弃（HMI 端删控件）。
-        // CID_P1_B_TRUTHDOWN/UP 不再处理；s_truth_mgdl 保留为占位常量（truth_mgdl 存占位、不训练）。
-
         case CID_P1_B_START:
-            s_detect_mode = false;  // 训练采集：确保不是从 page0 检测按钮串过来的状态
-            s_collecting  = true;
-            s_col_sec     = 0;
-            ESP_LOGI(TAG, "[COLLECT] START scene=%d (30s window)",
-                     (int)s_scene);
-            // TODO: xTaskCreate collect_task (30s 采集窗口 + 1Hz 推 tTimer/jProg)
+            s_collecting = true;
+            s_col_sec    = 0;
+            ESP_LOGI(TAG, "[DETECT] START (30s window, 4 场景自动全算)");
             break;
 
         case CID_P1_B_CANCEL:
-            s_detect_mode = false;
-            s_collecting  = false;
-            s_col_sec     = 0;
+            s_collecting = false;
+            s_col_sec    = 0;
             nextion_set_text(s_nextion, "tTimer", "00:00/00:30");
             nextion_set_val (s_nextion, "jProg",  0);
-            ESP_LOGI(TAG, "[COLLECT] CANCEL");
+            ESP_LOGI(TAG, "[DETECT] CANCEL");
             break;
-
-        // bSave 已删（采集完自动存 NVS，手动保存按钮冗余）
 
         case CID_P1_B_BACK:
             nextion_set_page(s_nextion, 0);
@@ -377,31 +306,31 @@ static void on_nextion_touch(uint8_t page, uint8_t comp, uint8_t event, void *us
     if (page == 2) {
         switch (comp) {
         case CID_P2_B_RETEST:
-            if (!g_has_record) {
-                ESP_LOGW(TAG, "[RETEST] no record yet (go to page1 → START 30s first)");
+            if (!s_scene_result_valid) {
+                ESP_LOGW(TAG, "[RETEST] 还没有检测结果，先去 page1 按开始检测");
                 break;
             }
-            // 用最近一次 30s 快照重新跑预测（同一条数据，方便人工对比公式）
+            // 用最近一次检测的同一份传感器快照重算 4 场景（不重新测 30s，方便人工对拍）
             {
-                predict_input_t pin = {
-                    .scene = g_last_record.scene,
-                    .hr    = g_last_record.hr,
-                    .spo2  = g_last_record.spo2,
-                    .to    = g_last_record.to,
-                    .ta    = g_last_record.ta,
-                    .rh1   = g_last_record.rh1,
-                    .rh2   = g_last_record.rh2,
-                };
-                glucose_predict(&pin, &g_last_predict);
-                // 真值走 Excel，端上无真值 → 不算 Clarke（zone 保持 CLARKE_ZONE_NONE）
+                predict_result_t pout4[4];
+                char tbuf[4][32];
+                for (uint8_t sc = GP_SCENE_FASTING; sc <= GP_SCENE_RANDOM; sc++) {
+                    predict_input_t pin = {
+                        .scene = sc, .hr = s_snap_hr, .spo2 = s_snap_spo2,
+                        .to = s_snap_to, .ta = s_snap_ta, .rh1 = s_snap_rh1, .rh2 = s_snap_rh2,
+                    };
+                    glucose_predict(&pin, &pout4[sc]);
+                    s_scene_mgdl[sc] = pout4[sc].glucose_mgdl;
+                    snprintf(tbuf[sc], sizeof(tbuf[sc]), "%.2f mmol/L", pout4[sc].glucose_mmol);
+                }
+                nextion_set_text(s_nextion, "tGFast", tbuf[GP_SCENE_FASTING]);
+                nextion_set_text(s_nextion, "tGPp1h", tbuf[GP_SCENE_PP1H]);
+                nextion_set_text(s_nextion, "tGPp2h", tbuf[GP_SCENE_PP2H]);
+                nextion_set_text(s_nextion, "tGRand", tbuf[GP_SCENE_RANDOM]);
 
-                char tbuf[32];
-                snprintf(tbuf, sizeof(tbuf), "%.2f mmol/L", g_last_predict.glucose_mmol);
-                nextion_set_text(s_nextion, "tGlucose", tbuf);
-                nextion_set_text(s_nextion, "tClarke", "--");
-
-                ESP_LOGI(TAG, "[RETEST] predict=%.1f mg/dL (truth via Excel)",
-                         g_last_predict.glucose_mgdl);
+                ESP_LOGI(TAG, "[RETEST] fasting=%.1f pp1h=%.1f pp2h=%.1f random=%.1f mg/dL (同一份传感器快照重算)",
+                         pout4[0].glucose_mgdl, pout4[1].glucose_mgdl,
+                         pout4[2].glucose_mgdl, pout4[3].glucose_mgdl);
             }
             break;
         case CID_P2_B_BACK:
@@ -414,17 +343,6 @@ static void on_nextion_touch(uint8_t page, uint8_t comp, uint8_t event, void *us
 
     if (page == 3) {
         switch (comp) {
-        case CID_P3_B_LEDUP:
-            ESP_LOGI(TAG, "[DEBUG] LED+ (TODO: max30102_set_led_pa API)");
-            break;
-        case CID_P3_B_LEDDOWN:
-            ESP_LOGI(TAG, "[DEBUG] LED- (TODO: max30102_set_led_pa API)");
-            break;
-        case CID_P3_B_REBOOT:
-            ESP_LOGW(TAG, "[DEBUG] REBOOT requested by UI");
-            vTaskDelay(pdMS_TO_TICKS(100));  // 让 log 出去 + 屏指令发完
-            esp_restart();
-            break;
         case CID_P3_B_BACK:
             nextion_set_page(s_nextion, 0);
             break;
@@ -434,13 +352,20 @@ static void on_nextion_touch(uint8_t page, uint8_t comp, uint8_t event, void *us
     }
 }
 
-// 屏显示刷新任务：每秒把缓存的最近读数推到 page0
+// 屏显示刷新任务：每秒把缓存的最近读数推到 page0；顺便处理 page3 波形的"进页重画"请求
 // 即使屏未接，UART TX 也只是空发字节，无任何副作用
 static void nextion_refresh_task(void *arg)
 {
     char buf[32];
     while (1) {
         if (s_nextion) {
+            // page3 波形重画：touch cb 里只置了 flag（cb 内禁阻塞），这里 1Hz tick 里真正去画，
+            // 保证已经过了至少一次"切页等渲染"的时间窗口（6/21 踩过的坑：切页前写会被刷回默认值）
+            if (s_p3_redraw_pending) {
+                s_p3_redraw_pending = false;
+                push_scene_trend_to_screen();
+            }
+
             // 心率
             if (g_hr_last > 0) {
                 snprintf(buf, sizeof(buf), "%d", (int)g_hr_last);
@@ -472,11 +397,8 @@ static void nextion_refresh_task(void *arg)
     }
 }
 
-// 前向声明：push_trend_to_screen 定义在文件靠后，但 collect_task 30s DONE 时要调用
-static void push_trend_to_screen(void);
-
-// page1 30s 采集任务（常驻，1Hz tick）
-// 仅在 s_collecting=true 时推进；到 30s 自动停 + log 一次完整快照
+// page1 30s 检测任务（常驻，1Hz tick）
+// 仅在 s_collecting=true 时推进；到 30s 自动停 + 4 场景一次性全算 + 跳 page2 显示
 static void collect_task(void *arg)
 {
     (void)arg;
@@ -494,206 +416,101 @@ static void collect_task(void *arg)
             if (s_col_sec >= 30) {
                 s_collecting = false;
 
-                // 两条路径共用同一份窗口结束时刻的 6 传感器快照
-                float hr = g_hr_last, spo2 = g_spo2_last;
-                float to = g_to_last, ta = g_t_env;
-                float rh1 = g_rh_finger, rh2 = g_rh_env;
+                // 窗口结束时刻的 6 传感器快照，缓存供 bRetest / page3 波形重画复用
+                s_snap_hr   = g_hr_last;   s_snap_spo2 = g_spo2_last;
+                s_snap_to   = g_to_last;   s_snap_ta   = g_t_env;
+                s_snap_rh1  = g_rh_finger; s_snap_rh2  = g_rh_env;
 
-                if (s_detect_mode) {
-                    // 检测路径：不写 g_last_record、不入队 NVS（没有真实场景标签，不能混进训练集）
-                    // 4 个场景各算一遍，一次性全展示，让用户自己看不同场景假设下的预测差异
-                    predict_result_t pout4[4];
-                    for (uint8_t sc = 0; sc < 4; sc++) {
-                        predict_input_t pin = {
-                            .scene = sc, .hr = hr, .spo2 = spo2,
-                            .to = to, .ta = ta, .rh1 = rh1, .rh2 = rh2,
-                        };
-                        glucose_predict(&pin, &pout4[sc]);
-                    }
-
-                    ESP_LOGI(TAG, "[DETECT] DONE hr=%.0f spo2=%.0f to=%.1f ta=%.1f rh1=%.0f rh2=%.0f",
-                             hr, spo2, to, ta, rh1, rh2);
-
-                    char tbuf[4][32];
-                    for (int i = 0; i < 4; i++) {
-                        snprintf(tbuf[i], sizeof(tbuf[i]), "%.2f mmol/L", pout4[i].glucose_mmol);
-                    }
-
-                    // 同样先切页等渲染，再写 page2 控件（6/21 踩过的坑，见训练路径注释）
-                    nextion_set_page(s_nextion, 2);
-                    vTaskDelay(pdMS_TO_TICKS(150));
-
-                    nextion_set_text(s_nextion, "tGFast", tbuf[0]);
-                    nextion_set_text(s_nextion, "tGPp1h", tbuf[1]);
-                    nextion_set_text(s_nextion, "tGPp2h", tbuf[2]);
-                    nextion_set_text(s_nextion, "tGRand", tbuf[3]);
-                    nextion_set_text(s_nextion, "tClarke", "--");
-                    // 趋势图只反映训练路径的真实历史，检测模式的假设性多值不推 push_trend_to_screen()
-
-                    ESP_LOGI(TAG, "[DETECT] fasting=%.1f pp1h=%.1f pp2h=%.1f random=%.1f mg/dL",
-                             pout4[0].glucose_mgdl, pout4[1].glucose_mgdl,
-                             pout4[2].glucose_mgdl, pout4[3].glucose_mgdl);
-
-                    s_detect_mode = false;  // 一次性；下次检测再按一次 page0 检测按钮
-                } else {
-                    // 训练采集路径（原逻辑不变）：把窗口结束时刻的传感器快照固化到 g_last_record
-                    g_last_record.ts_sec     = (uint32_t)(esp_timer_get_time() / 1000000ULL);
-                    g_last_record.scene      = (uint8_t)s_scene;
-                    g_last_record.truth_mgdl = (int16_t)s_truth_mgdl;
-                    g_last_record.hr         = hr;
-                    g_last_record.spo2       = spo2;
-                    g_last_record.to         = to;
-                    g_last_record.ta         = ta;
-                    g_last_record.rh1        = rh1;
-                    g_last_record.rh2        = rh2;
-                    g_has_record = true;
-
-                    // 采集完成即自动存 NVS（免去"绕回 page1 按保存"）。
-                    // 6/21：真值改走 Excel 事后按 id 录入，truth_mgdl 此处存占位、不参与训练。
-                    if (s_save_queue &&
-                        xQueueSend(s_save_queue, &g_last_record, 0) == pdTRUE) {
-                        // bSave 已删，无需再防手动重复入队；保留 g_has_record=true 让 page2「重测」可用
-                        ESP_LOGI(TAG, "[SAVE] auto-enqueued (采集完成自动保存)");
-                    }
-
-                    ESP_LOGI(TAG, "[COLLECT] DONE scene=%d "
-                                  "hr=%.0f spo2=%.0f to=%.1f ta=%.1f rh1=%.0f rh2=%.0f",
-                             (int)s_scene, hr, spo2, to, ta, rh1, rh2);
-
-                    // M3：30s 结束立即跑预测 + 跳 page2 显示
+                // 4 个场景各算一遍，一次性全展示（不存 NVS：训练数据已封板，检测数据不留痕）
+                predict_result_t pout4[4];
+                char tbuf[4][32];
+                for (uint8_t sc = GP_SCENE_FASTING; sc <= GP_SCENE_RANDOM; sc++) {
                     predict_input_t pin = {
-                        .scene = (uint8_t)s_scene,
-                        .hr    = hr,
-                        .spo2  = spo2,
-                        .to    = to,
-                        .ta    = ta,
-                        .rh1   = rh1,
-                        .rh2   = rh2,
+                        .scene = sc, .hr = s_snap_hr, .spo2 = s_snap_spo2,
+                        .to = s_snap_to, .ta = s_snap_ta, .rh1 = s_snap_rh1, .rh2 = s_snap_rh2,
                     };
-                    predict_result_t pout;
-                    glucose_predict(&pin, &pout);
-                    // 真值改走 Excel 事后录入，端上无真值 → 不算 Clarke（zone 保持 CLARKE_ZONE_NONE）
-
-                    // 缓存预测结果（bRetest 重算用 + page2 切换刷新用）
-                    g_last_predict = pout;
-                    g_has_predict  = true;
-
-                    // 把本次预测值压入趋势缓存（满 N 条左移，保留最近 N 条；仅本次开机内）
-                    if (s_pred_n < PRED_HIST_N) {
-                        s_pred_hist[s_pred_n++] = (int16_t)pout.glucose_mgdl;
-                    } else {
-                        memmove(s_pred_hist, s_pred_hist + 1, (PRED_HIST_N - 1) * sizeof(int16_t));
-                        s_pred_hist[PRED_HIST_N - 1] = (int16_t)pout.glucose_mgdl;
-                    }
-
-                    // 先备好显示文字，等切到 page2 后再写（见下方顺序说明）
-                    char tbuf[32];
-                    snprintf(tbuf, sizeof(tbuf), "%.2f mmol/L", pout.glucose_mmol);
-
-                    // 自动跳到 page2 展示结果
-                    // ⚠ 顺序很关键：tGlucose / tClarke / sTrend 都是 page2 控件。
-                    //   在 page1 时对它们赋值，屏会收到但切页后 page2 重载会刷成设计器默认值
-                    //   → tGlucose 跳页后变空、sTrend 的 add 全丢（6/21 实测）。
-                    //   必须先 set_page 让 page2 成为当前页、留时间渲染，再写所有 page2 控件。
-                    nextion_set_page(s_nextion, 2);
-
-                    // 给屏幕约 150ms 渲染新 page，确保 page2 控件就绪
-                    vTaskDelay(pdMS_TO_TICKS(150));
-
-                    // 切页完成后再写 page2 控件：文字 + 波形
-                    nextion_set_text(s_nextion, "tGlucose", tbuf);
-                    // 无真值 → Clarke 区显示 "--"（演示日如需真值评估再临时启用）
-                    nextion_set_text(s_nextion, "tClarke", "--");
-                    push_trend_to_screen();
-
-                    ESP_LOGI(TAG, "[M3] predict=%.1f mg/dL (%.2f mmol/L) zone=%c "
-                                  "(press SAVE to persist, or RETEST to recompute)",
-                             pout.glucose_mgdl, pout.glucose_mmol, (char)pout.zone);
+                    glucose_predict(&pin, &pout4[sc]);
+                    s_scene_mgdl[sc] = pout4[sc].glucose_mgdl;
+                    snprintf(tbuf[sc], sizeof(tbuf[sc]), "%.2f mmol/L", pout4[sc].glucose_mmol);
                 }
+                s_scene_result_valid = true;
+
+                ESP_LOGI(TAG, "[DETECT] DONE hr=%.0f spo2=%.0f to=%.1f ta=%.1f rh1=%.0f rh2=%.0f "
+                              "-> fasting=%.1f pp1h=%.1f pp2h=%.1f random=%.1f mg/dL",
+                         s_snap_hr, s_snap_spo2, s_snap_to, s_snap_ta, s_snap_rh1, s_snap_rh2,
+                         pout4[0].glucose_mgdl, pout4[1].glucose_mgdl,
+                         pout4[2].glucose_mgdl, pout4[3].glucose_mgdl);
+
+                // 自动跳到 page2 展示结果
+                // ⚠ 顺序很关键：page2 的控件在切页前写会被 page 重载刷成设计器默认值（6/21 实测）。
+                //   必须先 set_page 让 page2 成为当前页、留时间渲染，再写所有 page2 控件。
+                nextion_set_page(s_nextion, 2);
+                vTaskDelay(pdMS_TO_TICKS(150));
+
+                nextion_set_text(s_nextion, "tGFast", tbuf[GP_SCENE_FASTING]);
+                nextion_set_text(s_nextion, "tGPp1h", tbuf[GP_SCENE_PP1H]);
+                nextion_set_text(s_nextion, "tGPp2h", tbuf[GP_SCENE_PP2H]);
+                nextion_set_text(s_nextion, "tGRand", tbuf[GP_SCENE_RANDOM]);
             }
         }
         vTaskDelay(pdMS_TO_TICKS(1000));
     }
 }
 
-// NVS 持久化任务：阻塞等 queue，把一条采集记录写入 flash
-// 单独任务的原因：nvs_commit 最坏 200ms+，绝不能在 RX cb 上下文调用
-static void save_task(void *arg)
+// page3 波形：进页时(s_p3_redraw_pending)清空重画，只画"最近一次检测"的 4 个场景点
+// 横轴 4 个点 = 空腹/餐后1h/餐后2h/随机，不是历史时序——每次检测/重测都会整体覆盖
+// USART HMI 的 add/cle 指令用 sTrend 的对象 objid（与 [[UI草图_v1.md]] page3 对齐）
+#define SCREEN_TREND_ID  2   // 7/03 实测：sTrend 挪到 page3 后 objid=2（bBack=1）
+
+static void push_scene_trend_to_screen(void)
 {
-    (void)arg;
-    collect_record_t rec;
-    while (1) {
-        if (xQueueReceive(s_save_queue, &rec, portMAX_DELAY) != pdTRUE) {
-            continue;
-        }
+    if (!s_nextion || !s_scene_result_valid) return;
 
-        nvs_handle_t h;
-        esp_err_t err = nvs_open(NVS_NS_GLUCOSE, NVS_READWRITE, &h);
-        if (err != ESP_OK) {
-            ESP_LOGE(TAG, "[NVS] open failed: %s", esp_err_to_name(err));
-            continue;
-        }
-
-        uint32_t next_id = 0;
-        nvs_get_u32(h, NVS_KEY_NEXT_ID, &next_id);   // key 不存在视为 0，不算错
-
-        char key[16];
-        snprintf(key, sizeof(key), "r%04u", (unsigned)next_id);
-
-        err = nvs_set_blob(h, key, &rec, sizeof(rec));
-        if (err == ESP_OK) {
-            err = nvs_set_u32(h, NVS_KEY_NEXT_ID, next_id + 1);
-        }
-        if (err == ESP_OK) {
-            err = nvs_commit(h);
-        }
-        nvs_close(h);
-
-        if (err == ESP_OK) {
-            ESP_LOGI(TAG, "[NVS] saved id=%u key=%s scene=%u truth=%d "
-                          "hr=%.0f spo2=%.0f to=%.1f ta=%.1f rh1=%.0f rh2=%.0f",
-                     (unsigned)next_id, key, rec.scene, (int)rec.truth_mgdl,
-                     rec.hr, rec.spo2, rec.to, rec.ta, rec.rh1, rec.rh2);
-        } else {
-            ESP_LOGE(TAG, "[NVS] save failed: %s", esp_err_to_name(err));
-        }
-    }
-}
-
-// M4（6/21 重构）：把最近 N 条【预测值】推到 page2.sTrend 波形（趋势演示主卖点）
-// 原画历史 truth_mgdl，但真值改走 Excel、端上 truth 为占位 → 波形是平线。
-// 改画 RAM 缓存 s_pred_hist 的预测值：有真实起伏，且不读 NVS、不碰已采数据。
-// 映射：60 mg/dL → 0；250 mg/dL → 255（线性 clip）
-// USART HMI 的 add/cle 指令用 sTrend 的 compID（与 [[UI草图_v1.md]] §3 page2 表对齐）
-#define SCREEN_TREND_ID  3   // 5/26 实测：sTrend 在 page2 是第 3 个对象
-
-static uint8_t mgdl_to_byte(float g)
-{
-    float y = (g - 60.0f) / 190.0f * 255.0f;
-    if (y < 0.0f)   y = 0.0f;
-    if (y > 255.0f) y = 255.0f;
-    return (uint8_t)y;
-}
-
-static void push_trend_to_screen(void)
-{
-    if (!s_nextion) return;
-
-    // 先清波形（cle 波形id,通道）—— add 指令是追加，多次跳 page2 会累积
+    // 先清波形（cle 波形id,通道）—— add 指令是追加，不清会跟上一次检测的点叠在一起
     char clear_cmd[32];
     snprintf(clear_cmd, sizeof(clear_cmd), "cle %d,0", SCREEN_TREND_ID);
     nextion_send_cmd(s_nextion, clear_cmd);
 
-    // 画本次开机内累积的最近 N 条预测值（按采集先后正序）
-    for (int i = 0; i < s_pred_n; i++) {
-        uint8_t y = mgdl_to_byte((float)s_pred_hist[i]);
+    // 这张图现在看的是"这一次检测里 4 个场景谁高谁低"，不是绝对值（绝对值 page2 文本已经有了）。
+    // 4 个场景本来就是同一次采集，差距通常不大，按固定 60~250 mg/dL 量程画会被压成几乎一条直线，
+    // 所以改成按本次的 min~max 自动拉伸满 0~255，差异看得明显。
+    float mn = s_scene_mgdl[0], mx = s_scene_mgdl[0];
+    for (int i = 1; i < 4; i++) {
+        if (s_scene_mgdl[i] < mn) mn = s_scene_mgdl[i];
+        if (s_scene_mgdl[i] > mx) mx = s_scene_mgdl[i];
+    }
+    float span = mx - mn;
+
+    // 4 个场景值之间线性插值、铺满整段横轴，连成一条平滑曲线（而不是台阶/竖线）。
+    // 只 add 4 个点的话横向只占 4 像素，纵向却可能是满量程跳变，连线会看着像竖线（6/17 记录过的坑）。
+    const int seg_points = 25;   // 相邻两个场景之间插值的点数，决定这条曲线横向铺多宽
+    for (int seg = 0; seg < 3; seg++) {
+        float v0 = s_scene_mgdl[seg];
+        float v1 = s_scene_mgdl[seg + 1];
+        for (int i = 0; i < seg_points; i++) {
+            float t = (float)i / (float)seg_points;
+            float v = v0 + (v1 - v0) * t;
+            uint8_t y = (span < 1.0f) ? 128
+                                       : (uint8_t)(((v - mn) / span) * 255.0f);
+            nextion_wave_add(s_nextion, SCREEN_TREND_ID, 0, y);
+        }
+    }
+    // 补最后一个点（随机场景），前面循环每段只画到起点、没画到终点
+    {
+        uint8_t y = (span < 1.0f) ? 128
+                                   : (uint8_t)(((s_scene_mgdl[3] - mn) / span) * 255.0f);
         nextion_wave_add(s_nextion, SCREEN_TREND_ID, 0, y);
     }
 
-    ESP_LOGI(TAG, "[TREND] pushed %d predicted points to sTrend (range 60~250 mg/dL → 0~255)", s_pred_n);
+    ESP_LOGI(TAG, "[TREND] page3 画出最近一次检测的场景对比曲线（空腹→餐后1h→餐后2h→随机），"
+                  "本次量程 %.1f~%.1f mg/dL 自动拉满", mn, mx);
 }
 
-// 启动时打印已存样本数（让用户知道历史积累）
+// NVS 命名空间（历史采集数据仍在 flash 里，这里只做启动时的只读汇总，不再写入）
+#define NVS_NS_GLUCOSE   "glucose"   // namespace（≤15 字符）
+#define NVS_KEY_NEXT_ID  "next_id"   // u32 自增计数
+
+// 启动时打印已存样本数（让用户知道历史积累；训练数据已封板，此后不再新增）
 static void nvs_print_summary(void)
 {
     nvs_handle_t h;
@@ -705,38 +522,6 @@ static void nvs_print_summary(void)
     nvs_get_u32(h, NVS_KEY_NEXT_ID, &next_id);
     nvs_close(h);
     ESP_LOGI(TAG, "[NVS] %u records persisted so far", (unsigned)next_id);
-}
-
-// 导出全部 NVS 采集记录为 CSV 到串口（进 page3 Debug 页时触发）
-// 6/21 重构：真值改走 Excel 事后按 id 录入 → 只导出 id + 6 维特征，不再导占位真值。
-//   id = NVS 持久自增序号（断电不丢），是和 Excel 对齐的锚（见 tools/merge_excel_truth.py）。
-// 6 维顺序严格对齐 tools/train_glucose.py FEATURE_COLS：scene,hr,spo2,to,ta,rh1,rh2
-// PC 端抓取：grep "\[CSV\]" 串口日志 | sed "s/\[CSV\] //" > device_<date>.csv
-static void nvs_dump_csv(void)
-{
-    nvs_handle_t h;
-    if (nvs_open(NVS_NS_GLUCOSE, NVS_READONLY, &h) != ESP_OK) {
-        ESP_LOGI(TAG, "[CSV] no records yet");
-        return;
-    }
-    uint32_t next_id = 0;
-    nvs_get_u32(h, NVS_KEY_NEXT_ID, &next_id);
-
-    printf("[CSV] id,scene,hr,spo2,to,ta,rh1,rh2\n");
-    int n = 0;
-    for (uint32_t id = 0; id < next_id; id++) {
-        char key[16];
-        snprintf(key, sizeof(key), "r%04u", (unsigned)id);
-        collect_record_t r;
-        size_t sz = sizeof(r);
-        if (nvs_get_blob(h, key, &r, &sz) != ESP_OK) continue;
-        printf("[CSV] %u,%u,%.1f,%.1f,%.2f,%.2f,%.1f,%.1f\n",
-               (unsigned)id, (unsigned)r.scene,
-               r.hr, r.spo2, r.to, r.ta, r.rh1, r.rh2);
-        n++;
-    }
-    nvs_close(h);
-    ESP_LOGI(TAG, "[CSV] dumped %d records to UART", n);
 }
 
 void app_main(void)
@@ -753,12 +538,6 @@ void app_main(void)
     }
     ESP_ERROR_CHECK(nvs_err);
     nvs_print_summary();
-
-    // 采集记录队列：cb → save_task 单向，深度 8 条够 30s 间隔下连按
-    s_save_queue = xQueueCreate(8, sizeof(collect_record_t));
-    if (!s_save_queue) {
-        ESP_LOGE(TAG, "save_queue alloc failed");
-    }
     // ----------------------------------------------------------------------
 
     ESP_ERROR_CHECK(i2c_bus_init());
@@ -854,24 +633,15 @@ void app_main(void)
         ESP_LOGE(TAG, "Failed to create max30102 task");
     }
 
-    // 屏刷新任务：优先级 4（< 传感器），1Hz 推 6 个文本字段到 page0
+    // 屏刷新任务：优先级 4（< 传感器），1Hz 推 6 个文本字段到 page0 + page3 波形重画
     ret = xTaskCreate(nextion_refresh_task, "nxt_refresh", 4096, NULL, 4, NULL);
     if (ret != pdPASS) {
         ESP_LOGE(TAG, "Failed to create nextion refresh task");
     }
 
-    // page1 采集任务：常驻 1Hz，仅 s_collecting=true 时推进 tTimer/jProg
+    // page1 检测任务：常驻 1Hz，仅 s_collecting=true 时推进 tTimer/jProg
     ret = xTaskCreate(collect_task, "collect", 3072, NULL, 4, NULL);
     if (ret != pdPASS) {
         ESP_LOGE(TAG, "Failed to create collect task");
-    }
-
-    // NVS 落盘任务：阻塞等 queue，把一条记录写 flash
-    // 优先级 3（< collect_task，保证采集 UI 推送优先）
-    if (s_save_queue) {
-        ret = xTaskCreate(save_task, "save", 4096, NULL, 3, NULL);
-        if (ret != pdPASS) {
-            ESP_LOGE(TAG, "Failed to create save task");
-        }
     }
 }
