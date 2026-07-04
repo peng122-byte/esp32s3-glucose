@@ -20,6 +20,7 @@
 #include "spo2_algorithm.h"
 #include "nextion.h"
 #include "glucose_predict.h"
+#include "web_ap.h"
 
 static const char *TAG = "GLUCOSE";
 
@@ -373,6 +374,11 @@ static void nextion_refresh_task(void *arg)
             snprintf(buf, sizeof(buf), "%.0f", g_rh_env);
             nextion_set_text(s_nextion, "tRh2", buf);
         }
+
+        // 网页上位机：把同一份读数也推给 web_ap（跟屏幕刷新用的是同一个 1Hz tick）
+        web_ap_update_live(g_hr_last, g_spo2_last, g_to_last, g_t_env, g_rh_finger, g_rh_env,
+                            s_collecting, s_col_sec);
+
         vTaskDelay(pdMS_TO_TICKS(1000));
     }
 }
@@ -423,6 +429,11 @@ static void collect_task(void *arg)
                 snprintf(tbuf[GP_SCENE_RANDOM], sizeof(tbuf[GP_SCENE_RANDOM]), "%.2f mmol/L",
                          pout4[GP_SCENE_RANDOM].glucose_mmol);
                 s_scene_result_valid = true;
+
+                // 网页上位机：记一条历史记录
+                web_ap_push_record(s_snap_hr, s_snap_spo2, s_snap_to, s_snap_ta, s_snap_rh1, s_snap_rh2,
+                                    pout4[GP_SCENE_FASTING].glucose_mmol, pout4[GP_SCENE_PP1H].glucose_mmol,
+                                    pout4[GP_SCENE_PP2H].glucose_mmol, pout4[GP_SCENE_RANDOM].glucose_mmol);
 
                 ESP_LOGI(TAG, "[DETECT] DONE hr=%.0f spo2=%.0f to=%.1f ta=%.1f rh1=%.0f rh2=%.0f "
                               "-> fasting=%.1f pp1h=%.1f pp2h=%.1f random=%.1f mg/dL",
@@ -528,6 +539,11 @@ void app_main(void)
     ESP_ERROR_CHECK(nvs_err);
     nvs_print_summary();
     // ----------------------------------------------------------------------
+
+    // ---------------------------- WiFi 热点 + 网页上位机 ----------------------------
+    // 7/03：答辩加分项，纯增量旁挂功能，不影响下面任何传感器/屏幕逻辑
+    web_ap_start();
+    // --------------------------------------------------------------------------------
 
     ESP_ERROR_CHECK(i2c_bus_init());
 
