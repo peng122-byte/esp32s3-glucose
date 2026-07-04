@@ -306,39 +306,12 @@ static void on_nextion_touch(uint8_t page, uint8_t comp, uint8_t event, void *us
     if (page == 2) {
         switch (comp) {
         case CID_P2_B_RETEST:
-            if (!s_scene_result_valid) {
-                ESP_LOGW(TAG, "[RETEST] 还没有检测结果，先去 page1 按开始检测");
-                break;
-            }
-            // 用最近一次检测的同一份传感器快照重算 4 场景（不重新测 30s，方便人工对拍）
-            // 前 3 项走场景条件模型；"随机"栏走场景无关模型 glucose_predict_general（7/03 决策）
-            {
-                predict_result_t pout4[4];
-                char tbuf[4][32];
-                predict_input_t pin_base = {
-                    .hr = s_snap_hr, .spo2 = s_snap_spo2,
-                    .to = s_snap_to, .ta = s_snap_ta, .rh1 = s_snap_rh1, .rh2 = s_snap_rh2,
-                };
-                for (uint8_t sc = GP_SCENE_FASTING; sc <= GP_SCENE_PP2H; sc++) {
-                    predict_input_t pin = pin_base;
-                    pin.scene = sc;
-                    glucose_predict(&pin, &pout4[sc]);
-                    s_scene_mgdl[sc] = pout4[sc].glucose_mgdl;
-                    snprintf(tbuf[sc], sizeof(tbuf[sc]), "%.2f mmol/L", pout4[sc].glucose_mmol);
-                }
-                glucose_predict_general(&pin_base, &pout4[GP_SCENE_RANDOM]);
-                s_scene_mgdl[GP_SCENE_RANDOM] = pout4[GP_SCENE_RANDOM].glucose_mgdl;
-                snprintf(tbuf[GP_SCENE_RANDOM], sizeof(tbuf[GP_SCENE_RANDOM]), "%.2f mmol/L",
-                         pout4[GP_SCENE_RANDOM].glucose_mmol);
-                nextion_set_text(s_nextion, "tGFast", tbuf[GP_SCENE_FASTING]);
-                nextion_set_text(s_nextion, "tGPp1h", tbuf[GP_SCENE_PP1H]);
-                nextion_set_text(s_nextion, "tGPp2h", tbuf[GP_SCENE_PP2H]);
-                nextion_set_text(s_nextion, "tGRand", tbuf[GP_SCENE_RANDOM]);
-
-                ESP_LOGI(TAG, "[RETEST] fasting=%.1f pp1h=%.1f pp2h=%.1f random=%.1f mg/dL (同一份传感器快照重算)",
-                         pout4[0].glucose_mgdl, pout4[1].glucose_mgdl,
-                         pout4[2].glucose_mgdl, pout4[3].glucose_mgdl);
-            }
+            // 7/03 改：不再拿缓存快照重算（那样数值必然和上次一样，观感像"没反应"）。
+            // "重测"改成退回 page1，让用户重新走一遍完整 30s 检测（真实重新采样）。
+            s_collecting = false;
+            s_col_sec    = 0;
+            nextion_set_page(s_nextion, 1);
+            ESP_LOGI(TAG, "[RETEST] 返回 page1，重新走一遍 30s 检测");
             break;
         case CID_P2_B_BACK:
             nextion_set_page(s_nextion, 0);
