@@ -73,6 +73,18 @@ typedef struct {
 void glucose_predict(const predict_input_t *in, predict_result_t *out);
 
 /**
+ * "随机"场景专用：场景无关模型（不含 scene 特征，用全部数据训练）
+ *
+ * 7/03 决策：page2 的"随机"栏不该是 glucose_predict() 里 scene=GP_SCENE_RANDOM
+ * 这一个类别分支（训练时样本量小、且语义上仍是"某个具体场景"），而应该代表
+ * "不知道具体场景时"的预测 —— 用一个从不看 scene 的独立模型给出。
+ *
+ * @param in  只用 hr/spo2/to/ta/rh1/rh2，in->scene 被忽略
+ * @param out 输出预测结果（zone 同样需配套 clarke_classify）
+ */
+void glucose_predict_general(const predict_input_t *in, predict_result_t *out);
+
+/**
  * Clarke Error Grid 分区
  *
  * 比对真值与预测值，判定属于 A~E 哪个区。

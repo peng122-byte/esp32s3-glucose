@@ -311,18 +311,25 @@ static void on_nextion_touch(uint8_t page, uint8_t comp, uint8_t event, void *us
                 break;
             }
             // 用最近一次检测的同一份传感器快照重算 4 场景（不重新测 30s，方便人工对拍）
+            // 前 3 项走场景条件模型；"随机"栏走场景无关模型 glucose_predict_general（7/03 决策）
             {
                 predict_result_t pout4[4];
                 char tbuf[4][32];
-                for (uint8_t sc = GP_SCENE_FASTING; sc <= GP_SCENE_RANDOM; sc++) {
-                    predict_input_t pin = {
-                        .scene = sc, .hr = s_snap_hr, .spo2 = s_snap_spo2,
-                        .to = s_snap_to, .ta = s_snap_ta, .rh1 = s_snap_rh1, .rh2 = s_snap_rh2,
-                    };
+                predict_input_t pin_base = {
+                    .hr = s_snap_hr, .spo2 = s_snap_spo2,
+                    .to = s_snap_to, .ta = s_snap_ta, .rh1 = s_snap_rh1, .rh2 = s_snap_rh2,
+                };
+                for (uint8_t sc = GP_SCENE_FASTING; sc <= GP_SCENE_PP2H; sc++) {
+                    predict_input_t pin = pin_base;
+                    pin.scene = sc;
                     glucose_predict(&pin, &pout4[sc]);
                     s_scene_mgdl[sc] = pout4[sc].glucose_mgdl;
                     snprintf(tbuf[sc], sizeof(tbuf[sc]), "%.2f mmol/L", pout4[sc].glucose_mmol);
                 }
+                glucose_predict_general(&pin_base, &pout4[GP_SCENE_RANDOM]);
+                s_scene_mgdl[GP_SCENE_RANDOM] = pout4[GP_SCENE_RANDOM].glucose_mgdl;
+                snprintf(tbuf[GP_SCENE_RANDOM], sizeof(tbuf[GP_SCENE_RANDOM]), "%.2f mmol/L",
+                         pout4[GP_SCENE_RANDOM].glucose_mmol);
                 nextion_set_text(s_nextion, "tGFast", tbuf[GP_SCENE_FASTING]);
                 nextion_set_text(s_nextion, "tGPp1h", tbuf[GP_SCENE_PP1H]);
                 nextion_set_text(s_nextion, "tGPp2h", tbuf[GP_SCENE_PP2H]);
@@ -421,18 +428,27 @@ static void collect_task(void *arg)
                 s_snap_to   = g_to_last;   s_snap_ta   = g_t_env;
                 s_snap_rh1  = g_rh_finger; s_snap_rh2  = g_rh_env;
 
-                // 4 个场景各算一遍，一次性全展示（不存 NVS：训练数据已封板，检测数据不留痕）
+                // 前 3 个场景（空腹/餐后1h/餐后2h）走场景条件模型；
+                // "随机"栏改走场景无关模型 glucose_predict_general（7/03 决策：
+                // 不再语义上蒙混成"某个具体场景"，而是用不含 scene 特征、全部数据训练的独立模型）
+                // 不存 NVS：训练数据已封板，检测数据不留痕
                 predict_result_t pout4[4];
                 char tbuf[4][32];
-                for (uint8_t sc = GP_SCENE_FASTING; sc <= GP_SCENE_RANDOM; sc++) {
-                    predict_input_t pin = {
-                        .scene = sc, .hr = s_snap_hr, .spo2 = s_snap_spo2,
-                        .to = s_snap_to, .ta = s_snap_ta, .rh1 = s_snap_rh1, .rh2 = s_snap_rh2,
-                    };
+                predict_input_t pin_base = {
+                    .hr = s_snap_hr, .spo2 = s_snap_spo2,
+                    .to = s_snap_to, .ta = s_snap_ta, .rh1 = s_snap_rh1, .rh2 = s_snap_rh2,
+                };
+                for (uint8_t sc = GP_SCENE_FASTING; sc <= GP_SCENE_PP2H; sc++) {
+                    predict_input_t pin = pin_base;
+                    pin.scene = sc;
                     glucose_predict(&pin, &pout4[sc]);
                     s_scene_mgdl[sc] = pout4[sc].glucose_mgdl;
                     snprintf(tbuf[sc], sizeof(tbuf[sc]), "%.2f mmol/L", pout4[sc].glucose_mmol);
                 }
+                glucose_predict_general(&pin_base, &pout4[GP_SCENE_RANDOM]);
+                s_scene_mgdl[GP_SCENE_RANDOM] = pout4[GP_SCENE_RANDOM].glucose_mgdl;
+                snprintf(tbuf[GP_SCENE_RANDOM], sizeof(tbuf[GP_SCENE_RANDOM]), "%.2f mmol/L",
+                         pout4[GP_SCENE_RANDOM].glucose_mmol);
                 s_scene_result_valid = true;
 
                 ESP_LOGI(TAG, "[DETECT] DONE hr=%.0f spo2=%.0f to=%.1f ta=%.1f rh1=%.0f rh2=%.0f "

@@ -10,6 +10,7 @@
 
 #include "glucose_predict.h"
 #include "glucose_model.h"
+#include "glucose_model_noscene.h"
 #include <math.h>
 #include "esp_log.h"
 
@@ -62,6 +63,33 @@ void glucose_predict(const predict_input_t *in, predict_result_t *out)
     ESP_LOGI(TAG, "[PREDICT] scene=%u hr=%.0f spo2=%.0f to=%.1f ta=%.1f rh1=%.0f rh2=%.0f "
                   "=> %.1f mg/dL (%.2f mmol/L)",
              s, in->hr, in->spo2, in->to, in->ta, in->rh1, in->rh2,
+             mgdl, out->glucose_mmol);
+}
+
+void glucose_predict_general(const predict_input_t *in, predict_result_t *out)
+{
+    if (!in || !out) return;
+
+    // 特征顺序必须与 tools/train_glucose.py 的 FEATURE_COLS_NOSCENE 严格一致：
+    //   [0]hr [1]spo2 [2]to [3]ta [4]rh1 [5]rh2 —— 不含 scene
+    double feat[6] = {
+        (double)in->hr,
+        (double)in->spo2,
+        (double)in->to,
+        (double)in->ta,
+        (double)in->rh1,
+        (double)in->rh2,
+    };
+
+    float mgdl = (float)score_noscene(feat);
+    mgdl = clip_f(mgdl, GLUCOSE_MIN_MGDL, GLUCOSE_MAX_MGDL);
+    out->glucose_mgdl = mgdl;
+    out->glucose_mmol = mgdl * MGDL_TO_MMOL;
+    out->zone         = CLARKE_ZONE_NONE;
+
+    ESP_LOGI(TAG, "[PREDICT-GENERAL] hr=%.0f spo2=%.0f to=%.1f ta=%.1f rh1=%.0f rh2=%.0f "
+                  "=> %.1f mg/dL (%.2f mmol/L)",
+             in->hr, in->spo2, in->to, in->ta, in->rh1, in->rh2,
              mgdl, out->glucose_mmol);
 }
 
